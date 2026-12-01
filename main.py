@@ -1,50 +1,58 @@
 import os
 import json
 import time
-import signal
 import statistics
+import traceback
 from datetime import datetime, timezone
 from collections import deque
 
+import requests
 import websocket
 
-# =====================================================
-# BOOM 1000 - SPIKE RESEARCH ENGINE V1
-# =====================================================
 
-PROJECT = "BOOM 1000 SPIKE RESEARCH ENGINE"
+# =========================================================
+# TESLA BOOM 1000 — REAL-TIME SPIKE DETECTOR + PRE-SPIKE AI
+# =========================================================
 
+PROJECT = "TESLA BOOM 1000"
 SYMBOL = "BOOM1000"
 
 WS_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 
-DATA_FILE = "dataset.json"
+DB_FILE = "dataset.json"
 
-# Durée maximale d'une session : 50 minutes
 SESSION_SECONDS = 3000
-
-# Sauvegarde périodique
 SAVE_INTERVAL = 30
+RECONNECT_DELAY = 5
 
-# Détection statistique
-WINDOW_SIZE = 200
+# Seuil minimal en points de prix
 MIN_SPIKE_JUMP = 5.0
+
+# Seuils de classification
+STRONG_SPIKE = 10.0
+MAJOR_SPIKE = 20.0
+
+# Analyse des ticks précédant le spike
+WINDOWS = [20, 50, 100, 200]
+
+# Taille de l'historique utilisé pour calculer le seuil adaptatif
+BASELINE_SIZE = 500
 SPIKE_MULTIPLIER = 10
 
-# Historique conservé
-MAX_TICKS = 250000
-MAX_SPIKES = 10000
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-# =====================================================
+
+# =========================================================
 # DATABASE
-# =====================================================
+# =========================================================
 
 db = {
     "project": PROJECT,
     "symbol": SYMBOL,
-    "created_at": datetime.now(timezone.utc).isoformat(),
+    "created_at": None,
     "updated_at": None,
-    "statistics": {
+    "stats": {
         "total_ticks": 0,
         "total_spikes": 0,
         "sessions": 0,
@@ -52,546 +60,462 @@ db = {
     },
     "ticks": [],
     "spikes": [],
-    "intervals": [],
-    "analysis": {}
+    "intervals": []
 }
+
+recent_quotes = deque(maxlen=500)
+recent_deltas = deque(maxlen=BASELINE_SIZE)
+
+last_spike_epoch = None
+last_save = time.time()
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
 
 
 def load_database():
+    global db, last_spike_epoch
 
-    global db
+    if not os.path.exists(DB_FILE):
+        db["created_at"] = now_iso()
+        return
 
-    if os.path.exists(DATA_FILE):
+    try:
+        with open(DB_FILE, "r", encoding="utf-8") as f:
+            old = json.load(f)
 
-        try:
+        for key in db:
+            if key in old:
+                db[key] = old[key]
 
-            with open(DATA_FILE, "r") as f:
-                old = json.load(f)
+        if not db.get("created_at"):
+            db["created_at"] = now_iso()
 
-            for key in db:
-                if key in old:
-                    db[key] = old[key]
+        # Reconstruire les buffers à partir des anciens ticks
+        ticks = db.get("ticks", [])
 
-            print("DATABASE CHARGEE")
+        for tick in ticks[-501:]:
+            quote = float(tick["quote"])
+            recent_quotes.append(quote)
 
-        except Exception as e:
-            print("DATABASE ERROR:", e)
+        for i in range(1, min(len(ticks), BASELINE_SIZE + 1)):
+            delta = float(ticks[-i]["quote"]) - float(ticks[-i - 1]["quote"])
 
-    else:
-        print("CREATION AUTOMATIQUE DE dataset.json")
+            # Ne pas intégrer les grands mouvements haussiers
+            # dans le calcul de la volatilité normale.
+            if 0 < delta < MIN_SPIKE_JUMP:
+                recent_deltas.append(abs(delta))
+            elif delta <= 0:
+                recent_deltas.append(abs(delta))
+
+        spikes = db.get("spikes", [])
+
+        if spikes:
+            last_spike_epoch = spikes[-1].get("epoch")
+
+        print("DATABASE LOADED")
+        print("Ticks:", len(ticks))
+        print("Spikes:", len(spikes))
+
+    except Exception as e:
+        print("DATABASE ERROR:", e)
 
 
 def save_database():
+    db["updated_at"] = now_iso()
 
-    db["updated_at"] = datetime.now(
-        timezone.utc
-    ).isoformat()
+    db["stats"]["total_ticks"] = len(db["ticks"])
+    db["stats"]["total_spikes"] = len(db["spikes"])
 
-    tmp = DATA_FILE + ".tmp"
+    temp_file = DB_FILE + ".tmp"
 
-    with open(tmp, "w") as f:
+    with open(temp_file, "w", encoding="utf-8") as f:
+        json.dump(db, f, indent=2, ensure_ascii=False)
 
-        json.dump(
-            db,
-            f,
-            indent=2,
-            ensure_ascii=False
+    os.replace(temp_file, DB_FILE)
+
+    print("DATABASE SAVED")
+
+
+# =========================================================
+# TELEGRAM
+# =========================================================
+
+def telegram(message):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        print("TELEGRAM NOT CONFIGURED")
+        return False
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+
+    try:
+        response = requests.post(
+            url,
+            json={
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": message,
+                "disable_web_page_preview": True
+            },
+            timeout=15
         )
 
-    os.replace(tmp, DATA_FILE)
+        response.raise_for_status()
+        return True
 
-    print(
-        "DATABASE SAUVEE | TICKS:",
-        db["statistics"]["total_ticks"],
-        "| SPIKES:",
-        db["statistics"]["total_spikes"]
-    )
+    except Exception as e:
+        print("TELEGRAM ERROR:", e)
+        return False
 
 
-# =====================================================
-# SIGNAL HANDLING
-# =====================================================
-
-running = True
-
-
-def stop_program(signum, frame):
-
-    global running
-
-    print("ARRET DEMANDE")
-
-    running = False
-
-
-signal.signal(signal.SIGTERM, stop_program)
-signal.signal(signal.SIGINT, stop_program)
-
-
-# =====================================================
-# STATISTICAL ENGINE
-# =====================================================
-
-recent_deltas = deque(maxlen=WINDOW_SIZE)
-
-recent_quotes = deque(maxlen=WINDOW_SIZE + 1)
-
+# =========================================================
+# SPIKE THRESHOLD
+# =========================================================
 
 def get_spike_threshold():
 
     if len(recent_deltas) < 30:
-
         return MIN_SPIKE_JUMP
 
-    median_delta = statistics.median(
-        recent_deltas
-    )
+    median_delta = statistics.median(recent_deltas)
 
-    return max(
-        MIN_SPIKE_JUMP,
-        median_delta * SPIKE_MULTIPLIER
-    )
+    adaptive_threshold = median_delta * SPIKE_MULTIPLIER
+
+    return max(MIN_SPIKE_JUMP, adaptive_threshold)
+
+
+# =========================================================
+# PRE-SPIKE ANALYSIS
+# =========================================================
+
+def analyze_window(quotes):
+
+    if len(quotes) < 2:
+        return None
+
+    deltas = [
+        quotes[i] - quotes[i - 1]
+        for i in range(1, len(quotes))
+    ]
+
+    positive = sum(1 for x in deltas if x > 0)
+    negative = sum(1 for x in deltas if x < 0)
+    neutral = sum(1 for x in deltas if x == 0)
+
+    absolute_moves = [abs(x) for x in deltas]
+
+    return {
+        "ticks": len(quotes),
+        "net_movement": round(quotes[-1] - quotes[0], 5),
+        "positive_moves": positive,
+        "negative_moves": negative,
+        "neutral_moves": neutral,
+        "average_absolute_move": round(
+            statistics.mean(absolute_moves), 6
+        ) if absolute_moves else 0,
+        "max_positive_move": round(max(deltas), 5),
+        "max_negative_move": round(min(deltas), 5),
+        "positive_ratio": round(
+            positive / len(deltas), 4
+        ) if deltas else 0,
+        "negative_ratio": round(
+            negative / len(deltas), 4
+        ) if deltas else 0
+    }
 
 
 def analyze_pre_spike():
 
     result = {}
 
-    for n in [20, 50, 100, 200]:
+    history = list(recent_quotes)
 
-        values = list(recent_quotes)[-n:]
+    for window in WINDOWS:
 
-        if len(values) < n:
-            continue
+        if len(history) >= window:
+            selected = history[-window:]
 
-        changes = [
-            values[i] - values[i - 1]
-            for i in range(1, len(values))
-        ]
+            result[str(window)] = analyze_window(selected)
 
-        result[str(n)] = {
-
-            "ticks": n,
-
-            "net_change": round(
-                values[-1] - values[0], 5
-            ),
-
-            "positive_moves": sum(
-                x > 0 for x in changes
-            ),
-
-            "negative_moves": sum(
-                x < 0 for x in changes
-            ),
-
-            "average_absolute_move": round(
-                statistics.mean(
-                    abs(x) for x in changes
-                ),
-                6
-            ),
-
-            "maximum_positive_move": round(
-                max(changes),
-                6
-            ),
-
-            "maximum_negative_move": round(
-                min(changes),
-                6
-            )
-        }
+        else:
+            result[str(window)] = None
 
     return result
 
 
-# =====================================================
+# =========================================================
+# SPIKE CLASSIFICATION
+# =========================================================
+
+def classify_spike(amplitude):
+
+    if amplitude >= MAJOR_SPIKE:
+        return "SPIKE MAJEUR"
+
+    if amplitude >= STRONG_SPIKE:
+        return "SPIKE FORT"
+
+    return "SPIKE"
+
+
+# =========================================================
 # SPIKE DETECTION
-# =====================================================
+# =========================================================
 
-def detect_spike(tick):
-
-    if len(recent_quotes) == 0:
-        return None
-
-    previous = recent_quotes[-1]
-
-    change = tick["quote"] - previous
-
-    threshold = get_spike_threshold()
-
-    # Boom 1000 : recherche des mouvements brusques
-    # positifs.
-
-    if change >= threshold:
-
-        spike = {
-
-            "id": db["statistics"]["total_spikes"] + 1,
-
-            "timestamp": tick["timestamp"],
-
-            "epoch": tick["epoch"],
-
-            "price_before": previous,
-
-            "price_after": tick["quote"],
-
-            "amplitude": round(change, 6),
-
-            "threshold": round(threshold, 6),
-
-            "pre_spike_analysis": analyze_pre_spike()
-        }
-
-        return spike
-
-    return None
-
-
-# =====================================================
-# INTERVAL ANALYSIS
-# =====================================================
-
-last_spike_epoch = None
-
-
-def register_spike(spike):
+def detect_spike(previous_quote, current_quote, epoch):
 
     global last_spike_epoch
 
-    if last_spike_epoch is not None:
+    amplitude = current_quote - previous_quote
 
-        interval = (
-            spike["epoch"] - last_spike_epoch
-        )
+    # Boom : on recherche les mouvements haussiers
+    if amplitude <= 0:
+        return
+
+    threshold = get_spike_threshold()
+
+    if amplitude < threshold:
+        return
+
+    # Éviter les doublons
+    if last_spike_epoch == epoch:
+        return
+
+    level = classify_spike(amplitude)
+
+    timestamp = datetime.fromtimestamp(
+        epoch, timezone.utc
+    ).isoformat()
+
+    # Analyse avant d'ajouter le tick du spike
+    pre_analysis = analyze_pre_spike()
+
+    interval = None
+
+    if last_spike_epoch is not None:
+        interval = epoch - last_spike_epoch
 
         db["intervals"].append({
-
-            "from_spike": last_spike_epoch,
-
-            "to_spike": spike["epoch"],
-
-            "seconds_between_spikes": interval
-
+            "previous_spike_epoch": last_spike_epoch,
+            "current_spike_epoch": epoch,
+            "seconds": interval
         })
 
-    last_spike_epoch = spike["epoch"]
+    spike = {
+        "epoch": epoch,
+        "timestamp": timestamp,
+        "previous_quote": previous_quote,
+        "current_quote": current_quote,
+        "amplitude": round(amplitude, 5),
+        "threshold": round(threshold, 5),
+        "classification": level,
+        "interval_since_previous": interval,
+        "pre_spike_analysis": pre_analysis
+    }
 
     db["spikes"].append(spike)
 
-    db["statistics"]["total_spikes"] += 1
+    last_spike_epoch = epoch
 
-    print("\n")
-    print("================================")
-    print("       SPIKE DETECTE")
-    print("================================")
-
-    print("AMPLITUDE:", spike["amplitude"])
-
-    print("PRICE:", spike["price_after"])
-
-    print("PRE-SPIKE PATTERNS:")
-
-    print(
-        json.dumps(
-            spike["pre_spike_analysis"],
-            indent=2
-        )
-    )
-
+    print("\n================================")
+    print("SPIKE DETECTED:", level)
+    print("AMPLITUDE:", amplitude)
+    print("PRICE:", current_quote)
+    print("TIME:", timestamp)
     print("================================\n")
 
+    # Enregistrement immédiat
+    save_database()
 
-# =====================================================
+    # Notification Telegram
+    message = (
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "🚨 TESLA BOOM 1000\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"⚡ ÉVÉNEMENT : {level}\n"
+        f"📊 Symbole : {SYMBOL}\n"
+        f"📈 Amplitude : +{amplitude:.5f}\n"
+        f"💰 Prix précédent : {previous_quote:.5f}\n"
+        f"💰 Prix actuel : {current_quote:.5f}\n"
+        f"🎯 Seuil détecté : {threshold:.5f}\n"
+        f"🕒 Heure UTC : {timestamp}\n\n"
+        "🔬 ANALYSE PRÉ-SPIKE\n"
+        f"20 ticks : {pre_analysis['20']}\n"
+        f"50 ticks : {pre_analysis['50']}\n"
+        f"100 ticks : {pre_analysis['100']}\n"
+        f"200 ticks : {pre_analysis['200']}\n\n"
+        "━━━━━━━━━━━━━━━━━━━━"
+    )
+
+    telegram(message)
+
+
+# =========================================================
 # TICK PROCESSING
-# =====================================================
+# =========================================================
 
-def process_tick(data):
+def process_tick(quote, epoch):
 
-    global recent_quotes
-    global recent_deltas
+    global last_save
 
-    tick_data = data.get("tick")
+    quote = float(quote)
+    epoch = int(epoch)
 
-    if not tick_data:
-        return
+    previous_quote = (
+        recent_quotes[-1] if recent_quotes else None
+    )
 
-    quote = float(tick_data["quote"])
+    if previous_quote is not None:
 
-    epoch = int(tick_data["epoch"])
+        delta = quote - previous_quote
 
-    timestamp = datetime.fromtimestamp(
-        epoch,
-        timezone.utc
-    ).isoformat()
+        # Détecter AVANT de mettre à jour le baseline
+        detect_spike(previous_quote, quote, epoch)
 
-    tick = {
-
-        "epoch": epoch,
-
-        "timestamp": timestamp,
-
-        "quote": quote,
-
-        "bid": float(
-            tick_data.get("bid", quote)
-        ),
-
-        "ask": float(
-            tick_data.get("ask", quote)
-        ),
-
-        "symbol": tick_data.get(
-            "symbol", SYMBOL
-        )
-    }
-
-    # Ignorer les doublons éventuels
-
-    if db["ticks"]:
-
-        last_epoch = db["ticks"][-1]["epoch"]
-
-        if epoch == last_epoch:
-            return
-
-    # Calcul du mouvement
-
-    if recent_quotes:
-
-        delta = quote - recent_quotes[-1]
-
-        recent_deltas.append(abs(delta))
-
-        spike = detect_spike(tick)
-
-        if spike:
-            register_spike(spike)
+        # Le baseline ne doit pas absorber les spikes
+        if abs(delta) < MIN_SPIKE_JUMP:
+            recent_deltas.append(abs(delta))
 
     recent_quotes.append(quote)
 
-    db["ticks"].append(tick)
+    db["ticks"].append({
+        "epoch": epoch,
+        "timestamp": datetime.fromtimestamp(
+            epoch, timezone.utc
+        ).isoformat(),
+        "quote": quote
+    })
 
-    db["statistics"]["total_ticks"] += 1
-
-    # Limitation de la taille du JSON
-
-    if len(db["ticks"]) > MAX_TICKS:
-
-        db["ticks"] = db["ticks"][-MAX_TICKS:]
-
-    if len(db["spikes"]) > MAX_SPIKES:
-
-        db["spikes"] = db["spikes"][-MAX_SPIKES:]
-
-    if len(db["intervals"]) > MAX_SPIKES:
-
-        db["intervals"] = db["intervals"][-MAX_SPIKES:]
-
-    if db["statistics"]["total_ticks"] % 100 == 0:
-
-        print(
-            "TICKS:",
-            db["statistics"]["total_ticks"],
-            "| PRICE:",
-            quote
-        )
+    if time.time() - last_save >= SAVE_INTERVAL:
+        save_database()
+        last_save = time.time()
 
 
-# =====================================================
-# HISTORICAL ANALYSIS
-# =====================================================
-
-def update_statistics():
-
-    spikes = db["spikes"]
-
-    intervals = [
-        x["seconds_between_spikes"]
-        for x in db["intervals"]
-    ]
-
-    analysis = {
-
-        "total_ticks": db["statistics"]["total_ticks"],
-
-        "total_spikes": len(spikes),
-
-        "average_spike_interval_seconds": None,
-
-        "minimum_interval": None,
-
-        "maximum_interval": None,
-
-        "average_spike_amplitude": None
-
-    }
-
-    if intervals:
-
-        analysis["average_spike_interval_seconds"] = round(
-            statistics.mean(intervals), 2
-        )
-
-        analysis["minimum_interval"] = min(intervals)
-
-        analysis["maximum_interval"] = max(intervals)
-
-    if spikes:
-
-        analysis["average_spike_amplitude"] = round(
-            statistics.mean(
-                x["amplitude"] for x in spikes
-            ),
-            5
-        )
-
-    db["analysis"] = analysis
-
-
-# =====================================================
+# =========================================================
 # DERIV CONNECTION
-# =====================================================
+# =========================================================
 
 def connect_deriv():
 
-    print("\nCONNEXION DERIV...")
+    print("CONNECTING TO DERIV...")
 
     ws = websocket.create_connection(
         WS_URL,
-        timeout=35,
-        enable_multithread=True
+        timeout=20,
+        origin="https://deriv.com"
     )
 
-    print("CONNEXION REUSSIE")
-
-    # Abonnement Boom 1000
-
     ws.send(json.dumps({
-
         "ticks": SYMBOL,
-
-        "subscribe": 1,
-
-        "req_id": 2001
-
+        "subscribe": 1
     }))
 
-    print("ABONNEMENT BOOM1000 ACTIVE")
-
+    print("DERIV CONNECTED")
     return ws
 
 
-# =====================================================
-# MAIN COLLECTOR
-# =====================================================
+def run_session():
 
-def main():
+    global last_save
 
-    load_database()
+    start_time = time.time()
 
-    start = time.time()
+    while time.time() - start_time < SESSION_SECONDS:
 
-    last_save = time.time()
-
-    db["statistics"]["sessions"] += 1
-
-    print("\n")
-    print("====================================")
-    print(PROJECT)
-    print("====================================")
-
-    print("SYMBOL:", SYMBOL)
-
-    print("DURATION:", SESSION_SECONDS)
-
-    print("SESSION:", db["statistics"]["sessions"])
-
-    print("====================================")
-
-    ws = None
-
-    while running:
-
-        if time.time() - start >= SESSION_SECONDS:
-            break
+        ws = None
 
         try:
+            ws = connect_deriv()
 
-            if ws is None:
+            while time.time() - start_time < SESSION_SECONDS:
 
-                ws = connect_deriv()
+                try:
+                    raw = ws.recv()
 
-            message = ws.recv()
+                    if not raw:
+                        continue
 
-            data = json.loads(message)
+                    data = json.loads(raw)
 
-            if "error" in data:
+                    if "error" in data:
+                        print("DERIV API ERROR:", data["error"])
+                        break
 
-                print("DERIV ERROR:", data["error"])
+                    if "tick" in data:
 
-                time.sleep(3)
+                        tick = data["tick"]
 
-                continue
+                        process_tick(
+                            tick["quote"],
+                            tick["epoch"]
+                        )
 
-            if data.get("msg_type") == "tick":
-
-                process_tick(data)
-
-            # Sauvegarde périodique
-
-            if time.time() - last_save >= SAVE_INTERVAL:
-
-                update_statistics()
-
-                save_database()
-
-                last_save = time.time()
+                except websocket.WebSocketTimeoutException:
+                    continue
 
         except Exception as e:
 
-            print("CONNECTION ERROR:", repr(e))
+            print("CONNECTION ERROR:", e)
 
-            db["statistics"]["connection_errors"] += 1
+            db["stats"]["connection_errors"] += 1
+            save_database()
+
+            time.sleep(RECONNECT_DELAY)
+
+        finally:
 
             if ws:
-
                 try:
                     ws.close()
                 except Exception:
                     pass
 
-                ws = None
-
-            if running:
-
-                print("RECONNEXION DANS 5 SECONDES")
-
-                time.sleep(5)
-
-    if ws:
-
-        try:
-            ws.close()
-        except Exception:
-            pass
-
-    update_statistics()
-
     save_database()
 
-    print("\nSESSION TERMINEE")
 
-    print(
-        json.dumps(
-            db["analysis"],
-            indent=2
-        )
+# =========================================================
+# MAIN
+# =========================================================
+
+def main():
+
+    print("====================================")
+    print(PROJECT)
+    print("REAL-TIME SPIKE DETECTION + ANALYSIS")
+    print("====================================")
+
+    load_database()
+
+    db["stats"]["sessions"] += 1
+
+    telegram(
+        "🟢 TESLA BOOM 1000\n"
+        "Nouvelle session démarrée.\n"
+        "Détection + analyse pré-spike activées."
     )
+
+    try:
+        run_session()
+
+    except KeyboardInterrupt:
+        print("STOPPED BY USER")
+
+    except Exception:
+        traceback.print_exc()
+
+    finally:
+
+        save_database()
+
+        telegram(
+            "🔵 TESLA BOOM 1000\n"
+            "Session terminée.\n"
+            f"Ticks : {len(db['ticks'])}\n"
+            f"Spikes : {len(db['spikes'])}"
+        )
+
+        print("SESSION FINISHED")
 
 
 if __name__ == "__main__":
-
     main()
