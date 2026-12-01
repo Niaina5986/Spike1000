@@ -1,4 +1,4 @@
-name: TESLA BOOM1000 PREDICTION ENGINE
+name: TESLA BOOM1000 V2
 
 on:
   workflow_dispatch:
@@ -10,8 +10,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: tesla-boom1000
-  cancel-in-progress: true
+  group: tesla-boom1000-v2
+  cancel-in-progress: false
 
 jobs:
   prediction-engine:
@@ -24,7 +24,7 @@ jobs:
         with:
           ref: main
 
-      - name: Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -33,7 +33,7 @@ jobs:
         run: |
           pip install websocket-client requests
 
-      - name: Run TESLA
+      - name: Run TESLA V2
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -42,14 +42,14 @@ jobs:
 
       - name: Save dataset
         run: |
-          git config user.name "TESLA BOT"
+          git config user.name "TESLA V2 BOT"
           git config user.email "tesla-bot@users.noreply.github.com"
 
           git add dataset.json
 
           if ! git diff --cached --quiet; then
-            git commit -m "TESLA prediction research update"
+            git commit -m "TESLA V2 prediction research"
             git push origin HEAD:main
           else
-            echo "No dataset changes"
+            echo "No changes"
           fi
