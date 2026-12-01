@@ -1,0 +1,63 @@
+name: BOOM 1000 Research Engine
+
+on:
+  workflow_dispatch:
+
+  schedule:
+    - cron: "0 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: boom1000-collector
+  cancel-in-progress: false
+
+jobs:
+
+  collector:
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 58
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install websocket-client
+
+      - name: Run Boom 1000 Engine
+        run: |
+          python -u main.py
+
+      - name: Save dataset automatically
+        run: |
+
+          git config user.name "BOOM1000 ENGINE"
+
+          git config user.email "actions@github.com"
+
+          git add dataset.json
+
+          if ! git diff --cached --quiet; then
+
+            git commit -m "BOOM1000 automatic dataset update"
+
+            git push origin main
+
+          else
+
+            echo "No new data"
+
+          fi
