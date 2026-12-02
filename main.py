@@ -14,10 +14,10 @@ import websocket
 
 
 # ============================================================
-# TESLA BOOM1000 V2.1 — CORRECTED RESEARCH ENGINE
+# TESLA BOOM1000 V2.2 — RESEARCH & VALIDATION ENGINE
 # ============================================================
 
-PROJECT = "TESLA BOOM1000 V2.1"
+PROJECT = "TESLA BOOM1000 V2.2"
 SYMBOL = "BOOM1000"
 
 WS_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
@@ -49,6 +49,10 @@ ALERT_THRESHOLD = 65
 
 TIMEFRAMES = [5, 10, 20, 50, 100]
 
+# Validation
+VALIDATION_THRESHOLDS = [20, 30, 40, 50, 60]
+VALIDATION_MIN_GROUP = 20
+
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
@@ -68,7 +72,8 @@ DEFAULT_STATS = {
     "connection_errors": 0,
     "configurations_generated": 0,
     "configurations_tested": 0,
-    "configurations_evaluated": 0
+    "configurations_evaluated": 0,
+    "validation_runs": 0
 }
 
 db = {
@@ -87,7 +92,8 @@ db = {
     "intervals": [],
 
     "discoveries": {},
-    "best_configurations": []
+    "best_configurations": [],
+    "validation": {}
 }
 
 quotes = deque(maxlen=1500)
@@ -120,7 +126,6 @@ def median(values):
 
 
 def safe_float(value, default=None):
-
     try:
         result = float(value)
 
@@ -134,8 +139,6 @@ def safe_float(value, default=None):
 
 
 def normalize_database():
-
-    global db
 
     db.setdefault("stats", {})
 
@@ -163,6 +166,9 @@ def normalize_database():
     if not isinstance(db.get("discoveries"), dict):
         db["discoveries"] = {}
 
+    if not isinstance(db.get("validation"), dict):
+        db["validation"] = {}
+
     db.setdefault("project", PROJECT)
     db.setdefault("symbol", SYMBOL)
     db.setdefault("created_at", now_iso())
@@ -176,12 +182,7 @@ def normalize_database():
 def telegram(message):
 
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
-
-        print(
-            "TELEGRAM NOT CONFIGURED: "
-            "check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"
-        )
-
+        print("TELEGRAM NOT CONFIGURED")
         return False
 
     try:
@@ -208,7 +209,6 @@ def telegram(message):
     except Exception as error:
 
         print("TELEGRAM ERROR:", error)
-
         return False
 
 
@@ -241,13 +241,11 @@ def load_database():
         if not isinstance(old, dict):
             raise ValueError("Invalid dataset structure")
 
-        # Fusion des anciennes données.
         for key in db:
 
             if key in old and key != "stats":
                 db[key] = old[key]
 
-        # Fusion des statistiques.
         old_stats = old.get("stats", {})
 
         if not isinstance(old_stats, dict):
@@ -258,7 +256,6 @@ def load_database():
 
         normalize_database()
 
-        # Restaurer les ticks récents.
         for tick in db["ticks"][-1500:]:
 
             quote = safe_float(tick.get("quote"))
@@ -270,7 +267,6 @@ def load_database():
             quotes.append(quote)
             epochs.append(int(epoch))
 
-        # Restaurer les prédictions en attente.
         pending_samples = db.get("pending_samples", [])
 
         if not isinstance(pending_samples, list):
@@ -283,28 +279,22 @@ def load_database():
             )
         )
 
-        # Dernier spike.
         if db["spikes"]:
             last_spike_epoch = db["spikes"][-1].get("epoch")
 
-        print("=" * 45)
+        print("=" * 50)
         print("DATABASE RESTORED")
         print("Ticks:", len(db["ticks"]))
         print("Spikes:", len(db["spikes"]))
         print("Training:", len(db["training_samples"]))
         print("Pending:", len(pending_samples))
-        print(
-            "Configurations generated:",
-            db["stats"]["configurations_generated"]
-        )
-        print("=" * 45)
+        print("Predictions:", len(db["predictions"]))
+        print("=" * 50)
 
     except Exception:
 
         print("DATABASE LOAD ERROR")
-
         traceback.print_exc()
-
         raise
 
 
@@ -357,7 +347,7 @@ def save_database():
 
 
 # ============================================================
-# INDICATORS
+# TECHNICAL INDICATORS
 # ============================================================
 
 def ema(values, period):
@@ -567,7 +557,6 @@ def build_features():
 
         sampled = data[::timeframe]
 
-        # Garantir que le dernier prix soit présent.
         if not sampled or sampled[-1] != data[-1]:
             sampled.append(data[-1])
 
@@ -616,7 +605,6 @@ def build_features():
         if bb:
 
             features[prefix + "BB_WIDTH"] = bb["width"]
-
             features[prefix + "BB_POSITION"] = bb["position"]
 
         changes = [
@@ -629,13 +617,11 @@ def build_features():
         if selected:
 
             features[prefix + "POSITIVE_RATIO"] = (
-                sum(x > 0 for x in selected)
-                / len(selected)
+                sum(x > 0 for x in selected) / len(selected)
             )
 
             features[prefix + "NEGATIVE_RATIO"] = (
-                sum(x < 0 for x in selected)
-                / len(selected)
+                sum(x < 0 for x in selected) / len(selected)
             )
 
             features[prefix + "REVERSALS"] = sum(
@@ -649,7 +635,8 @@ def build_features():
                 sampled[-1] - indicators["EMA_9"]
             )
 
-    # Tick statistics.
+    # Tick statistics
+
     deltas = [
         data[i] - data[i - 1]
         for i in range(1, len(data))
@@ -665,11 +652,8 @@ def build_features():
         absolute = [abs(x) for x in selected]
 
         features[f"TICK_VOL_{window}"] = mean(absolute)
-
         features[f"TICK_MEDIAN_{window}"] = median(absolute)
-
         features[f"TICK_MAX_{window}"] = max(absolute)
-
         features[f"TICK_NET_{window}"] = sum(selected)
 
         features[f"TICK_STD_{window}"] = (
@@ -696,14 +680,21 @@ def build_features():
 # LABEL MANAGEMENT
 # ============================================================
 
-def mark_spike_samples():
+def mark_spike_samples(spike_epoch):
 
     for sample in pending_samples:
 
         age = tick_counter - sample["tick_number"]
 
         if 1 <= age <= PREDICTION_HORIZON:
+
             sample["positive"] = True
+
+            if not sample.get("first_spike_tick"):
+
+                sample["first_spike_tick"] = tick_counter
+
+                sample["first_spike_epoch"] = spike_epoch
 
 
 def finalize_samples():
@@ -727,6 +718,24 @@ def finalize_samples():
                 "SPIKE" if label == 1 else "NO_SPIKE"
             )
 
+            sample["lead_ticks"] = (
+                sample.get("first_spike_tick", 0)
+                - sample["tick_number"]
+                if label == 1 else None
+            )
+
+            # Mise à jour de la prédiction d'origine.
+            for prediction in reversed(db["predictions"]):
+
+                if prediction.get("tick_number") == sample["tick_number"]:
+
+                    prediction["outcome"] = sample["outcome"]
+                    prediction["label"] = label
+                    prediction["lead_ticks"] = sample["lead_ticks"]
+                    prediction["completed"] = True
+
+                    break
+
             db["training_samples"].append(sample)
 
         else:
@@ -740,7 +749,7 @@ def finalize_samples():
 
 
 # ============================================================
-# KNN — CORRECTED COMMON FEATURES
+# KNN ENGINE
 # ============================================================
 
 def knn_predict(current):
@@ -776,7 +785,6 @@ def knn_predict(current):
 
     reference = samples[-500:]
 
-    # Calcul de la couverture des indicateurs.
     coverage = {}
 
     for key in current:
@@ -794,7 +802,6 @@ def knn_predict(current):
 
         coverage[key] = count / len(reference)
 
-    # Garder les indicateurs présents dans au moins 80 %.
     keys = [
         key
         for key, ratio in coverage.items()
@@ -810,21 +817,14 @@ def knn_predict(current):
             "reference_samples": len(reference)
         }
 
-    # Ne conserver que les observations compatibles.
     compatible = []
 
     for sample in reference:
 
-        valid = True
-
-        for key in keys:
-
-            if safe_float(
-                sample["features"].get(key)
-            ) is None:
-
-                valid = False
-                break
+        valid = all(
+            safe_float(sample["features"].get(key)) is not None
+            for key in keys
+        )
 
         if valid:
             compatible.append(sample)
@@ -838,7 +838,6 @@ def knn_predict(current):
             "compatible_samples": len(compatible)
         }
 
-    # Normalisation robuste.
     medians = {}
     scales = {}
 
@@ -856,13 +855,12 @@ def knn_predict(current):
             for value in values
         ]
 
-        scale = max(
+        medians[key] = med
+
+        scales[key] = max(
             median(deviations),
             0.000001
         )
-
-        medians[key] = med
-        scales[key] = scale
 
     def distance(a, b):
 
@@ -870,13 +868,8 @@ def knn_predict(current):
 
         for key in keys:
 
-            x = (
-                a[key] - medians[key]
-            ) / scales[key]
-
-            y = (
-                b[key] - medians[key]
-            ) / scales[key]
+            x = (a[key] - medians[key]) / scales[key]
+            y = (b[key] - medians[key]) / scales[key]
 
             total += (x - y) ** 2
 
@@ -886,10 +879,7 @@ def knn_predict(current):
 
     for sample in compatible:
 
-        d = distance(
-            current,
-            sample["features"]
-        )
+        d = distance(current, sample["features"])
 
         neighbors.append((
             d,
@@ -901,11 +891,7 @@ def knn_predict(current):
     selected = neighbors[:K_NEIGHBORS]
 
     if not selected:
-
-        return {
-            "status": "NO_NEIGHBORS",
-            "score": None
-        }
+        return {"status": "NO_NEIGHBORS", "score": None}
 
     weights = [
         (1 / (d + 0.01), label)
@@ -917,11 +903,7 @@ def knn_predict(current):
     )
 
     if total_weight <= 0:
-
-        return {
-            "status": "NO_WEIGHT",
-            "score": None
-        }
+        return {"status": "NO_WEIGHT", "score": None}
 
     score = (
         sum(
@@ -933,18 +915,26 @@ def knn_predict(current):
         * 100
     )
 
+    compatible_positives = sum(
+        sample["label"] == 1
+        for sample in compatible
+    )
+
     base_rate = (
-        positives / len(samples) * 100
+        compatible_positives / len(compatible) * 100
     )
 
     return {
         "status": "ACTIVE",
         "score": round(score, 2),
         "base_rate": round(base_rate, 2),
+
         "samples": len(samples),
         "compatible_samples": len(compatible),
+
         "positives": positives,
         "negatives": negatives,
+
         "neighbors": len(selected),
         "features": len(keys)
     }
@@ -978,10 +968,12 @@ def generate_configurations(features):
 
             config.append({
                 "feature": key,
+
                 "direction": random.choice([
                     "HIGH",
                     "LOW"
                 ]),
+
                 "threshold_type": random.choice([
                     "MEDIAN",
                     "Q25",
@@ -1002,16 +994,10 @@ def get_threshold(values, threshold_type):
     ordered = sorted(values)
 
     if threshold_type == "Q25":
-
-        index = int(
-            (len(ordered) - 1) * 0.25
-        )
+        index = int((len(ordered) - 1) * 0.25)
 
     elif threshold_type == "Q75":
-
-        index = int(
-            (len(ordered) - 1) * 0.75
-        )
+        index = int((len(ordered) - 1) * 0.75)
 
     else:
         return median(ordered)
@@ -1036,10 +1022,7 @@ def evaluate_configurations(configurations):
     if len(samples) < MIN_TRAINING:
         return []
 
-    split = max(
-        1,
-        int(len(samples) * 0.70)
-    )
+    split = max(1, int(len(samples) * 0.70))
 
     reference = samples[:split]
     validation = samples[split:]
@@ -1074,10 +1057,7 @@ def evaluate_configurations(configurations):
             key = condition["feature"]
 
             thresholds[key] = get_threshold(
-                [
-                    row[key]
-                    for row in matched
-                ],
+                [row[key] for row in matched],
                 condition["threshold_type"]
             )
 
@@ -1126,15 +1106,8 @@ def evaluate_configurations(configurations):
             elif sample["label"] == 1:
                 fn += 1
 
-        precision = (
-            tp / (tp + fp)
-            if tp + fp else 0
-        )
-
-        recall = (
-            tp / (tp + fn)
-            if tp + fn else 0
-        )
+        precision = tp / (tp + fp) if tp + fp else 0
+        recall = tp / (tp + fn) if tp + fn else 0
 
         f1 = (
             2 * precision * recall / (precision + recall)
@@ -1217,10 +1190,13 @@ def discover_patterns():
         db["discoveries"] = {
             "updated_at": now_iso(),
             "feature_count": len(features),
+
             "configurations_generated": len(configurations),
+
             "configurations_evaluated": (
                 db["stats"]["configurations_evaluated"]
             ),
+
             "top_results": results[:20]
         }
 
@@ -1234,10 +1210,7 @@ def discover_patterns():
         db["stats"]["configurations_evaluated"]
     )
 
-    print(
-        "BEST RESULTS:",
-        len(results)
-    )
+    print("BEST RESULTS:", len(results))
 
 
 # ============================================================
@@ -1256,7 +1229,8 @@ def detect_spike(previous, current, epoch):
     if last_spike_epoch == epoch:
         return
 
-    mark_spike_samples()
+    # Associer le spike aux prédictions encore ouvertes.
+    mark_spike_samples(epoch)
 
     interval = None
 
@@ -1290,8 +1264,15 @@ def detect_spike(previous, current, epoch):
 
     last_spike_epoch = epoch
 
+    print(
+        "SPIKE DETECTED:",
+        amplitude,
+        "| TOTAL:",
+        len(db["spikes"])
+    )
+
     telegram(
-        "🚨 TESLA V2.1 — SPIKE CONFIRMED\n\n"
+        "🚨 TESLA V2.2 — SPIKE CONFIRMED\n\n"
         f"Symbol: {SYMBOL}\n"
         f"Amplitude: +{amplitude:.5f}\n"
         f"Price: {current:.5f}\n"
@@ -1321,9 +1302,13 @@ def predict():
         "timestamp": now_iso(),
         "tick_number": tick_counter,
         "quote": quotes[-1],
+
         "horizon": PREDICTION_HORIZON,
+
         "features": features,
-        "model": result
+        "model": result,
+
+        "completed": False
     }
 
     db["predictions"].append(record)
@@ -1332,9 +1317,18 @@ def predict():
         "tick_number": tick_counter,
         "timestamp": record["timestamp"],
         "quote": quotes[-1],
+
         "features": features,
+
         "positive": False,
-        "completed": False
+        "completed": False,
+
+        "first_spike_tick": None,
+        "first_spike_epoch": None,
+
+        "model_score": result.get("score"),
+        "model_base_rate": result.get("base_rate"),
+        "model_status": result.get("status")
     })
 
     if result.get("score") is None:
@@ -1375,7 +1369,7 @@ def predict():
         db["stats"]["total_alerts"] += 1
 
         telegram(
-            "🧠 TESLA V2.1 — POTENTIAL SPIKE\n\n"
+            "🧠 TESLA V2.2 — POTENTIAL SPIKE\n\n"
             f"Symbol: {SYMBOL}\n"
             f"Price: {quotes[-1]:.5f}\n"
             f"KNN score: {score:.2f}/100\n"
@@ -1386,6 +1380,243 @@ def predict():
             f"Horizon: {PREDICTION_HORIZON} ticks\n\n"
             "STATUS: EXPERIMENTAL SIGNAL"
         )
+
+
+# ============================================================
+# VALIDATION ENGINE
+# ============================================================
+
+def update_validation_report():
+
+    samples = [
+        sample
+        for sample in db["training_samples"]
+        if sample.get("completed")
+        and sample.get("label") in (0, 1)
+    ]
+
+    scored = []
+
+    for sample in samples:
+
+        score = safe_float(
+            sample.get("model_score")
+        )
+
+        if score is None:
+            continue
+
+        scored.append({
+            "score": score,
+            "label": sample["label"],
+
+            "lead_ticks": sample.get("lead_ticks"),
+
+            "features": sample.get("features", {})
+        })
+
+    if not scored:
+
+        print("VALIDATION: WAITING FOR SCORED SAMPLES")
+
+        return None
+
+    total = len(scored)
+
+    positives = sum(
+        x["label"] == 1
+        for x in scored
+    )
+
+    negatives = total - positives
+
+    thresholds_report = {}
+
+    for threshold in VALIDATION_THRESHOLDS:
+
+        group = [
+            x for x in scored
+            if x["score"] >= threshold
+        ]
+
+        hits = sum(
+            x["label"] == 1
+            for x in group
+        )
+
+        false_positives = len(group) - hits
+
+        precision = (
+            hits / len(group) * 100
+            if group else 0
+        )
+
+        thresholds_report[str(threshold)] = {
+            "predictions": len(group),
+            "hits": hits,
+            "false_positives": false_positives,
+            "precision": round(precision, 2)
+        }
+
+    # Lead time before spikes.
+    lead_values = [
+        x["lead_ticks"]
+        for x in scored
+        if x["label"] == 1
+        and isinstance(x["lead_ticks"], (int, float))
+    ]
+
+    average_lead = (
+        mean(lead_values)
+        if lead_values else None
+    )
+
+    # Feature comparison.
+    positive_samples = [
+        x for x in scored
+        if x["label"] == 1
+    ]
+
+    negative_samples = [
+        x for x in scored
+        if x["label"] == 0
+    ]
+
+    feature_analysis = []
+
+    if (
+        len(positive_samples) >= VALIDATION_MIN_GROUP
+        and len(negative_samples) >= VALIDATION_MIN_GROUP
+    ):
+
+        all_keys = set()
+
+        for sample in positive_samples + negative_samples:
+            all_keys.update(sample["features"].keys())
+
+        for key in all_keys:
+
+            pos_values = [
+                safe_float(x["features"].get(key))
+                for x in positive_samples
+            ]
+
+            neg_values = [
+                safe_float(x["features"].get(key))
+                for x in negative_samples
+            ]
+
+            pos_values = [
+                x for x in pos_values
+                if x is not None
+            ]
+
+            neg_values = [
+                x for x in neg_values
+                if x is not None
+            ]
+
+            if len(pos_values) < VALIDATION_MIN_GROUP:
+                continue
+
+            if len(neg_values) < VALIDATION_MIN_GROUP:
+                continue
+
+            pos_mean = mean(pos_values)
+            neg_mean = mean(neg_values)
+
+            combined = pos_values + neg_values
+
+            scale = max(
+                statistics.pstdev(combined),
+                0.000001
+            )
+
+            difference = abs(pos_mean - neg_mean) / scale
+
+            feature_analysis.append({
+                "feature": key,
+
+                "positive_mean": round(pos_mean, 8),
+                "negative_mean": round(neg_mean, 8),
+
+                "standardized_difference": round(
+                    difference,
+                    4
+                ),
+
+                "positive_observations": len(pos_values),
+                "negative_observations": len(neg_values)
+            })
+
+    feature_analysis.sort(
+        key=lambda x: x["standardized_difference"],
+        reverse=True
+    )
+
+    report = {
+        "updated_at": now_iso(),
+
+        "total_scored_predictions": total,
+
+        "positive_outcomes": positives,
+        "negative_outcomes": negatives,
+
+        "historical_spike_rate": round(
+            positives / total * 100,
+            2
+        ),
+
+        "thresholds": thresholds_report,
+
+        "average_lead_ticks": (
+            round(average_lead, 2)
+            if average_lead is not None
+            else None
+        ),
+
+        "top_pre_spike_features": feature_analysis[:30]
+    }
+
+    db["validation"] = report
+
+    db["stats"]["validation_runs"] += 1
+
+    print("\n========== VALIDATION REPORT ==========")
+
+    print("Scored predictions:", total)
+    print("Spike outcomes:", positives)
+    print("No-spike outcomes:", negatives)
+
+    for threshold, values in thresholds_report.items():
+
+        print(
+            f"SCORE >= {threshold}% | "
+            f"COUNT: {values['predictions']} | "
+            f"HITS: {values['hits']} | "
+            f"FALSE POSITIVES: {values['false_positives']} | "
+            f"PRECISION: {values['precision']}%"
+        )
+
+    print("Average lead ticks:", average_lead)
+
+    print("\nTOP PRE-SPIKE FEATURES")
+
+    for item in feature_analysis[:10]:
+
+        print(
+            item["feature"],
+            "| DIFFERENCE:",
+            item["standardized_difference"],
+            "| SPIKE MEAN:",
+            item["positive_mean"],
+            "| NORMAL MEAN:",
+            item["negative_mean"]
+        )
+
+    print("=======================================\n")
+
+    return report
 
 
 # ============================================================
@@ -1405,10 +1636,13 @@ def process_tick(quote, epoch):
 
     tick_counter += 1
 
-    finalize_samples()
-
+    # Ajouter le nouveau tick avant de finaliser
+    # pour ne pas manquer un spike au 50e tick.
     if previous is not None:
+
         detect_spike(previous, quote, epoch)
+
+    finalize_samples()
 
     quotes.append(quote)
     epochs.append(epoch)
@@ -1430,6 +1664,8 @@ def process_tick(quote, epoch):
     if tick_counter - last_discovery >= DISCOVERY_INTERVAL:
 
         discover_patterns()
+
+        update_validation_report()
 
         last_discovery = tick_counter
 
@@ -1515,10 +1751,7 @@ def run_session():
 
         except Exception as error:
 
-            print(
-                "CONNECTION ERROR:",
-                error
-            )
+            print("CONNECTION ERROR:", error)
 
             db["stats"]["connection_errors"] += 1
 
@@ -1561,6 +1794,7 @@ def main():
     print("=" * 55)
     print(PROJECT)
     print("MULTI-INDICATORS + KNN + MONTE CARLO")
+    print("AUTOMATIC PREDICTION VALIDATION")
     print("=" * 55)
 
     load_database()
@@ -1574,19 +1808,18 @@ def main():
     if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
 
         telegram(
-            "🟢 TESLA V2.1 STARTED\n\n"
+            "🟢 TESLA V2.2 STARTED\n\n"
             "BOOM1000\n"
             "Historical dataset restored.\n"
             "Multi-indicator engine active.\n"
             "KNN engine active.\n"
-            "Monte Carlo discovery active."
+            "Monte Carlo discovery active.\n"
+            "Prediction validation active."
         )
 
     else:
 
-        print(
-            "WARNING: TELEGRAM SECRETS NOT FOUND"
-        )
+        print("WARNING: TELEGRAM SECRETS NOT FOUND")
 
     try:
 
@@ -1602,12 +1835,14 @@ def main():
 
     finally:
 
+        update_validation_report()
+
         save_database()
 
         stats = db.get("stats", {})
 
         telegram(
-            "🔵 TESLA V2.1 SESSION FINISHED\n\n"
+            "🔵 TESLA V2.2 SESSION FINISHED\n\n"
             f"Ticks: {tick_counter}\n"
             f"Spikes: {len(db['spikes'])}\n"
             f"Predictions: {len(db['predictions'])}\n"
@@ -1616,6 +1851,8 @@ def main():
             f"{stats.get('configurations_generated', 0)}\n"
             f"Evaluated configurations: "
             f"{stats.get('configurations_evaluated', 0)}\n"
+            f"Validation runs: "
+            f"{stats.get('validation_runs', 0)}\n"
             f"Connection errors: "
             f"{stats.get('connection_errors', 0)}"
         )
